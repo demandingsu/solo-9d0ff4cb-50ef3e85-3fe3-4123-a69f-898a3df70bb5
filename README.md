@@ -12,6 +12,11 @@
    额度不足时少配，甚至不配；任何时刻每笔捐款的「待拨 + 已拨」不超过其捐款金额。
 4. 支持捐款**整笔退款**。即使原捐款已退，其对应的**已拨金额仍占用**个人上限与赞助总额；
    退款作废旧待拨后，腾出的待拨额度按登记顺序自动**补位**（含跨项目补位）。
+   退款接口**幂等且并发安全**：同一笔捐款的退款只入账一次，退款置位、退款流水、待拨作废与
+   补位重算在同一个 `BEGIN IMMEDIATE` 事务内原子生效，任一步出错整体回滚、可原样重办；
+   重复请求返回 **409** 并回传**首次退款的金额与时间**，且不会重算待拨——首次退款办妥后
+   被财务查到的待拨单，不会因为重发退款而失效。历史遗留的重复退款流水以**最早入账的一笔为准**，
+   原始记录全部保留供查账。
 5. 财务按项目查询待拨/已拨明细，凭查询到的待拨明细确认拨付。
    确认时提交的明细与该项目**当前待拨明细逐笔对不上**（数量、id、金额任一不一致）则
    **整单退回**（HTTP 409，事务回滚，零改动），响应体同时回传当前最新待拨快照。
@@ -52,7 +57,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | GET | `/campaigns/{id}/projects` | 项目列表 |
 | POST | `/campaigns/{id}/donations` | 登记一笔捐款（整数分，>0），登记后立即重算配捐 |
 | GET | `/campaigns/{id}/donations` | 捐款列表，可用 `?include_refunded=false` 只看有效捐款 |
-| POST | `/campaigns/{id}/donations/{donation_id}/refund` | 整笔退款（重复退款返回 409） |
+| POST | `/campaigns/{id}/donations/{donation_id}/refund` | 整笔退款（幂等；重复退款 409，回传首次退款金额/时间） |
+| GET | `/campaigns/{id}/donations/{donation_id}/refunds` | 查账：该捐款全部退款流水，按入账先后排列，历史重复记录均保留 |
 | GET | `/campaigns/{id}/projects/{pid}/allocations` | 按项目查明细，`?status_filter=pending|disbursed` |
 | POST | `/campaigns/{id}/projects/{pid}/disbursements` | 凭待拨明细确认拨付，对不上则整单退回（409） |
 | GET | `/campaigns/{id}/projects/{pid}/disbursements` | 拨付单据列表 |
@@ -86,6 +92,13 @@ curl -s -X POST http://localhost:8000/campaigns/1/donations/1/refund
 curl -s http://localhost:8000/campaigns/1
 #    -> 午餐 40000、图书室 20000（补位）、奖学金 10000
 
+# 3b. 重复退款（含财务双击/网络重试）：409，响应体带回首次退款的金额与时间，
+#     且不重算待拨，上一步补位后的待拨 id 保持不变
+curl -s -X POST http://localhost:8000/campaigns/1/donations/1/refund
+#    -> 409 {"detail":{"message":"...重复请求不再入账","donation_id":1,
+#                      "amount":50000,"refunded_at":"..."}}
+curl -s http://localhost:8000/campaigns/1/donations/1/refunds   # 查账：流水按入账先后列出
+
 # 4. 拿退款前查到的旧待拨明细去确认拨付 -> 409 整单退回，响应带回当前待拨快照
 curl -s -X POST http://localhost:8000/campaigns/1/projects/1/disbursements \
   -H 'Content-Type: application/json' \
@@ -101,10 +114,12 @@ curl -s "http://localhost:8000/campaigns/1/projects/1/allocations?status_filter=
 python3 tests/run_tests.py
 ```
 
-不依赖 pytest，使用 FastAPI TestClient + 临时 SQLite 库，共 68 项断言，覆盖：
+不依赖 pytest，使用 FastAPI TestClient + 临时 SQLite 库，共 88 项断言，覆盖：
 示例播种、登记顺序配捐、少配/不配、跨项目补位、已拨在退款后仍占两类额度、
 部分已拨后重算的不变量（待拨+已拨 ≤ 捐款金额）、旧单/篡改金额/重复 id 整单退回、
-20 并发写无锁错误、整数分校验、404/409 与 /docs 可用性。
+20 并发写无锁错误、整数分校验、404/409 与 /docs 可用性，以及退款修复专项：
+10 并发退款仅 1 笔入账（其余 409 且带回首次金额/时间）、重发不重算待拨、
+写入失败整事务回滚后可重办、旧库重复流水以最早一笔为准且原记录留存。
 
 ## 六、数据模型
 
@@ -112,6 +127,6 @@ python3 tests/run_tests.py
 - `donor` 捐款人（个人上限，活动内姓名唯一）
 - `project` 项目
 - `donation` 捐款（金额、退款标记与退款时间）
-- `donation_refund` 退款流水（整笔）
+- `donation_refund` 退款流水（整笔；同一捐款正常仅 1 笔，历史重复流水保留供查账，以最早一笔为准）
 - `allocation` 配捐明细（`pending` 待拨 / `disbursed` 已拨）
 - `disbursement` / `disbursement_item` 拨付单据及其明细（审计留存）

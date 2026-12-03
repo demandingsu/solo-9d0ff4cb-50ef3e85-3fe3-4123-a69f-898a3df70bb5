@@ -368,6 +368,142 @@ check("/docs 可打开", r.status_code == 200 and "公益活动配捐平台" in 
 r = client.get("/openapi.json")
 check("OpenAPI 结构完整", r.status_code == 200 and len(r.json()["paths"]) >= 8)
 
+# ---------------------------------------------------------------- 退款幂等与并发
+section("退款幂等：同一笔捐款并发只入账一次，重复请求 409 且不重算待拨")
+ctx = make_campaign(100000, [("并发退款人", 100000)], ["并发退款项目"])
+cid = ctx["id"]
+pid = ctx["projects"][0]
+rid = donate(cid, 0, 0, 40000, ctx)
+# 再加一笔，制造补位空间
+rid2 = donate(cid, 0, 0, 30000, ctx)
+refund_codes: list[int] = []
+rlock = threading.Lock()
+
+
+def refund_worker() -> None:
+    rr = client.post(f"/campaigns/{cid}/donations/{rid}/refund")
+    with rlock:
+        refund_codes.append(rr.status_code)
+
+
+threads = [threading.Thread(target=refund_worker) for _ in range(10)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+check(
+    "10 个并发退款：恰好 1 个 200、9 个 409",
+    refund_codes.count(200) == 1 and refund_codes.count(409) == 9,
+    refund_codes,
+)
+audit = client.get(f"/campaigns/{cid}/donations/{rid}/refunds").json()
+check("退款流水只入账 1 笔", len(audit) == 1 and audit[0]["amount"] == 40000, audit)
+
+# 409 响应带回首次退款的金额、时间
+r = client.post(f"/campaigns/{cid}/donations/{rid}/refund")
+check("重复退款 409", r.status_code == 409, r.text)
+detail = r.json()["detail"]
+check(
+    "409 带回首次退款金额与时间",
+    detail.get("amount") == audit[0]["amount"]
+    and detail.get("refunded_at") == audit[0]["created_at"],
+    detail,
+)
+
+# 首次退款办妥后查到的待拨快照，不能只因重发被退回
+snap = pending_map(cid, pid)
+check("首次退款后仍有待拨（第二笔补位）", snap == {next(iter(snap)): 30000}, snap)
+client.post(f"/campaigns/{cid}/donations/{rid}/refund")  # 重发
+check("重发后待拨 id 与金额不变", pending_map(cid, pid) == snap, pending_map(cid, pid))
+r = client.post(
+    f"/campaigns/{cid}/projects/{pid}/disbursements",
+    json={"lines": [{"allocation_id": a, "amount": m} for a, m in snap.items()]},
+)
+check("快照未被重发作废，可正常确认拨付", r.status_code == 201, r.text)
+check(
+    "重发不新增流水",
+    len(client.get(f"/campaigns/{cid}/donations/{rid}/refunds").json()) == 1,
+)
+_ = rid2
+
+# ---------------------------------------------------------------- 写入失败回滚后可重办
+section("退款写入失败整体回滚，排除故障后原样重办成功")
+ctx = make_campaign(50000, [("回滚人", 50000)], ["回滚项目"])
+cid = ctx["id"]
+pid = ctx["projects"][0]
+rid = donate(cid, 0, 0, 25000, ctx)
+before = pending_map(cid, pid)
+# 触发器让退款流水写入必失败，模拟事务中途的写入错误
+raw = connect()
+raw.execute(
+    "CREATE TRIGGER fail_refund_insert BEFORE INSERT ON donation_refund "
+    "BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"
+)
+raw.close()
+fail_client = TestClient(app, raise_server_exceptions=False)
+r = fail_client.post(f"/campaigns/{cid}/donations/{rid}/refund")
+check("写入失败返回 5xx", r.status_code >= 500, (r.status_code, r.text[:80]))
+raw = connect()
+drow = raw.execute("SELECT refunded, refunded_at FROM donation WHERE id=?", (rid,)).fetchone()
+nref = raw.execute(
+    "SELECT COUNT(*) n FROM donation_refund WHERE donation_id=?", (rid,)
+).fetchone()["n"]
+raw.close()
+check("回滚：捐款仍未退款", drow["refunded"] == 0 and drow["refunded_at"] is None, dict(drow))
+check("回滚：无退款流水", nref == 0, nref)
+check("回滚：待拨不变", pending_map(cid, pid) == before, pending_map(cid, pid))
+# 排除故障后重办
+raw = connect()
+raw.execute("DROP TRIGGER fail_refund_insert")
+raw.close()
+r = client.post(f"/campaigns/{cid}/donations/{rid}/refund")
+check("故障排除后重办成功", r.status_code == 200 and r.json()["amount"] == 25000, r.text)
+r = client.post(f"/campaigns/{cid}/donations/{rid}/refund")
+check("重办后再重发为 409", r.status_code == 409, r.text)
+check(
+    "重办仅 1 笔流水",
+    len(client.get(f"/campaigns/{cid}/donations/{rid}/refunds").json()) == 1,
+)
+
+# ---------------------------------------------------------------- 旧库重复流水查账
+section("旧库兼容：历史重复流水以最早一笔为准、原记录留存可查")
+ctx = make_campaign(20000, [("旧库人", 20000)], ["旧库项目"])
+cid = ctx["id"]
+rid = donate(cid, 0, 0, 12000, ctx)
+raw = connect()
+raw.execute("BEGIN IMMEDIATE")
+raw.execute(
+    "UPDATE donation SET refunded=1, refunded_at='2026-11-01 08:00:00' WHERE id=?", (rid,)
+)
+raw.execute(
+    "INSERT INTO donation_refund (donation_id, amount, created_at) VALUES (?, 12000, '2026-11-01 08:00:00')",
+    (rid,),
+)
+raw.execute(
+    "INSERT INTO donation_refund (donation_id, amount, created_at) VALUES (?, 12000, '2026-11-01 08:00:05')",
+    (rid,),
+)
+raw.execute("COMMIT")
+raw.close()
+r = client.post(f"/campaigns/{cid}/donations/{rid}/refund")
+check("旧库已退款重发 -> 409", r.status_code == 409, r.text)
+check(
+    "409 以最早一笔流水为准",
+    r.json()["detail"]["refunded_at"] == "2026-11-01 08:00:00"
+    and r.json()["detail"]["amount"] == 12000,
+    r.text,
+)
+records = client.get(f"/campaigns/{cid}/donations/{rid}/refunds").json()
+check("两笔历史流水全部留存、按入账先后排列", len(records) == 2 and records[0]["id"] < records[1]["id"], records)
+r = client.post(f"/campaigns/{cid}/donations/{rid}/refund")
+check(
+    "单捐款活动重发立即查回首次退款，不依赖其他补位",
+    r.status_code == 409 and r.json()["detail"]["refunded_at"] == "2026-11-01 08:00:00",
+    r.text,
+)
+r = client.post(f"/campaigns/{cid}/donations/999999/refund")
+check("不存在的捐款退款 -> 404", r.status_code == 404, r.text)
+
 print(f"\n结果：{PASSED} 通过 / {FAILED} 失败")
 if FAILED:
     traceback.print_exc()

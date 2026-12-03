@@ -61,6 +61,15 @@ class RefundOut(BaseModel):
     refunded_at: str | None = None
 
 
+class RefundRecordOut(BaseModel):
+    """退款流水（查账用）；同一捐款理论上仅一笔，历史重复流水全部保留。"""
+
+    id: int
+    donation_id: int
+    amount: int
+    created_at: str
+
+
 class AllocationOut(BaseModel):
     allocation_id: int
     donation_id: int

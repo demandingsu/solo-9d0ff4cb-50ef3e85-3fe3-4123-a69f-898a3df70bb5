@@ -19,6 +19,7 @@ from .models import (
     DonorCreate,
     ProjectCreate,
     RefundOut,
+    RefundRecordOut,
 )
 
 router = APIRouter(prefix="/campaigns/{campaign_id}", tags=["活动内资源"])
@@ -139,11 +140,24 @@ def list_donations(
     return [_donation_out(r) for r in conn.execute(sql, params).fetchall()]
 
 
-@router.post("/donations/{donation_id}/refund", response_model=RefundOut)
+@router.post(
+    "/donations/{donation_id}/refund",
+    response_model=RefundOut,
+    summary="整笔退款（幂等；重复请求 409 并回传首次退款金额/时间）",
+)
 def refund_donation(campaign_id: int, donation_id: int, conn: sqlite3.Connection = DbDep) -> dict:
+    """同一笔捐款的退款只入账一次。
+
+    - 首次请求 200：置退款态、写 1 笔退款流水、作废该捐款待拨并按原规则补位重算，全流程一个事务。
+    - 重复请求（含并发、网络重试、双击）409：回传最早一笔退款的金额与时间，不写入、不重算待拨，
+      因此首次退款办妥后被财务查到的待拨单不会因重发而失效。
+    - 事务内任一步出错整体回滚，可原样重发；历史遗留的重复流水以最早入账的一笔为准，原记录留存。
+    """
     row = services.refund_donation(conn, campaign_id, donation_id)
+    # 重复流水以最早入账的一笔为准
     refund = conn.execute(
-        "SELECT amount, created_at FROM donation_refund WHERE donation_id=? ORDER BY id DESC LIMIT 1",
+        "SELECT amount, created_at FROM donation_refund "
+        "WHERE donation_id=? ORDER BY id ASC LIMIT 1",
         (donation_id,),
     ).fetchone()
     return {
@@ -151,6 +165,21 @@ def refund_donation(campaign_id: int, donation_id: int, conn: sqlite3.Connection
         "amount": refund["amount"],
         "refunded_at": refund["created_at"],
     }
+
+
+@router.get(
+    "/donations/{donation_id}/refunds",
+    response_model=list[RefundRecordOut],
+    summary="查账：某笔捐款的全部退款流水（按入账先后）",
+)
+def list_refunds(campaign_id: int, donation_id: int, conn: sqlite3.Connection = DbDep) -> list[dict]:
+    services.require_donation(conn, campaign_id, donation_id)
+    rows = conn.execute(
+        "SELECT id, donation_id, amount, created_at FROM donation_refund "
+        "WHERE donation_id=? ORDER BY id ASC",
+        (donation_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------- 财务：待拨 / 已拨查询与确认 ----------

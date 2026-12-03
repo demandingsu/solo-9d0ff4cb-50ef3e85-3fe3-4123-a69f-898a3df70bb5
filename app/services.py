@@ -196,16 +196,66 @@ def create_donation(
     return require_donation(conn, campaign_id, donation_id)
 
 
+def _earliest_refund(
+    conn: sqlite3.Connection, donation_id: int
+) -> sqlite3.Row | None:
+    """该捐款最早入账的一笔退款流水（重复流水以最早一笔为准）。"""
+    return conn.execute(
+        """
+        SELECT id, donation_id, amount, created_at
+          FROM donation_refund
+         WHERE donation_id = ?
+         ORDER BY id ASC
+         LIMIT 1
+        """,
+        (donation_id,),
+    ).fetchone()
+
+
+def _raise_duplicate_refund(conn: sqlite3.Connection, donation_id: int) -> None:
+    """构造重复退款的 409（由 immediate_tx 统一回滚），回传最早一笔流水金额/时间。"""
+    earliest = _earliest_refund(conn, donation_id)
+    raise Conflict(
+        {
+            "message": f"捐款 {donation_id} 已退款，重复请求不再入账",
+            "donation_id": donation_id,
+            "amount": earliest["amount"] if earliest else None,
+            "refunded_at": earliest["created_at"] if earliest else None,
+        }
+    )
+
+
 def refund_donation(conn: sqlite3.Connection, campaign_id: int, donation_id: int) -> sqlite3.Row:
-    """整笔退款：删除该笔捐款的待拨，已拨保留并继续占用两类额度，随后补位重算。"""
-    donation = require_donation(conn, campaign_id, donation_id)
-    if donation["refunded"]:
-        raise Conflict(f"捐款 {donation_id} 已退款，不支持重复退款")
+    """整笔退款（幂等、可重办）。
+
+    并发安全：退款状态判断、捐款置退款态、退款流水写入、待拨作废与补位重算
+    全部在同一个 BEGIN IMMEDIATE 写事务内完成，任一步出错整体回滚，可原样重发。
+    同一笔捐款只有一个请求能把 refunded 从 0 改为 1（条件 UPDATE 的 rowcount=1），
+    因此退款流水只入账一次；重复请求在事务内读到已退款状态后直接 409，
+    不再删除/重建待拨，首次退款办妥后被财务查到的待拨单不会因重发而失效。
+    """
+    # 仅做存在性校验（404），退款状态必须在事务内判断，避免事务外旧读导致并发双入账
+    require_donation(conn, campaign_id, donation_id)
     with immediate_tx(conn):
-        conn.execute(
-            "UPDATE donation SET refunded=1, refunded_at=datetime('now') WHERE id=?",
-            (donation_id,),
+        current = conn.execute(
+            "SELECT refunded FROM donation WHERE id=? AND campaign_id=?",
+            (donation_id, campaign_id),
+        ).fetchone()
+        if current is not None and current["refunded"]:
+            # 重复退款：回传最早一笔流水的金额与时间；不做任何写入、不重算待拨
+            _raise_duplicate_refund(conn, donation_id)
+
+        # 条件 UPDATE 兜底：只有 refunded=0 时才置位，rowcount 必须恰好为 1
+        cur = conn.execute(
+            "UPDATE donation SET refunded=1, refunded_at=datetime('now') "
+            "WHERE id=? AND campaign_id=? AND refunded=0",
+            (donation_id, campaign_id),
         )
+        if cur.rowcount != 1:
+            # 并发下已被另一个事务抢先退款：交由 immediate_tx 整体回滚，按重复请求处理
+            _raise_duplicate_refund(conn, donation_id)
+
+        donation = require_donation(conn, campaign_id, donation_id)
         conn.execute(
             "INSERT INTO donation_refund (donation_id, amount) VALUES (?, ?)",
             (donation_id, donation["amount"]),
